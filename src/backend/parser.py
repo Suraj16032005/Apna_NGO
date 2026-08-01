@@ -3,38 +3,37 @@ import pandas as pd
 from collections import defaultdict
 import re
 import json
+import multiprocessing
 
 COLUMN_SPLIT = 380
 
+# Footer: 
+PAGE_FOOTER_PATTERN = re.compile(r'^\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2}:\d{2}')
+
+# Header:
+PAGE_HEADER_PATTERN = re.compile(r'^DAILY MAIN CAUSELIST COURT NO')
+
 # ====================================================
 # STEP 1
-# EXTRACT LEFT/RIGHT ROWS
+# EXTRACT LEFT/RIGHT ROWS (MULTIPROCESSING ACCELERATED)
 # ====================================================
 
-def extract_rows(pdf_path):
-
-    all_rows = []
-
+def extract_pages_chunk(pdf_path, page_indices):
+    rows_list = []
     with pdfplumber.open(pdf_path) as pdf:
-
-        for page_no, page in enumerate(pdf.pages, start=1):
-
+        for idx in page_indices:
+            page = pdf.pages[idx]
+            page_no = idx + 1
             words = page.extract_words()
-
             rows = defaultdict(list)
-
             for word in words:
-
                 y = round(word["top"])
                 rows[y].append(word)
 
             for y in sorted(rows):
-
                 left_words = []
                 right_words = []
-
                 for w in sorted(rows[y], key=lambda x: x["x0"]):
-
                     if w["x0"] < COLUMN_SPLIT:
                         left_words.append(w["text"])
                     else:
@@ -49,11 +48,34 @@ def extract_rows(pdf_path):
                 if PAGE_HEADER_PATTERN.match(left_text):
                     continue
 
-                all_rows.append({
+                rows_list.append({
                     "page": page_no,
                     "left": left_text,
                     "right": right_text
                 })
+    return rows_list
+
+def extract_rows(pdf_path):
+    with pdfplumber.open(pdf_path) as pdf:
+        total_pages = len(pdf.pages)
+
+    num_workers = min(multiprocessing.cpu_count(), 8)
+
+    if total_pages < 10 or num_workers <= 1:
+        # Fallback to single-threaded extraction for small lists
+        return pd.DataFrame(extract_pages_chunk(pdf_path, range(total_pages)))
+
+    page_indices = list(range(total_pages))
+    chunk_size = (total_pages + num_workers - 1) // num_workers
+    chunks = [page_indices[i:i + chunk_size] for i in range(0, total_pages, chunk_size)]
+    pool_args = [(pdf_path, chunk) for chunk in chunks if chunk]
+
+    all_rows = []
+    ctx = multiprocessing.get_context("spawn")
+    with ctx.Pool(processes=num_workers) as pool:
+        results = pool.starmap(extract_pages_chunk, pool_args)
+        for r in results:
+            all_rows.extend(r)
 
     return pd.DataFrame(all_rows)
 
@@ -64,20 +86,17 @@ def extract_rows(pdf_path):
 # ====================================================
 
 CASE_PATTERN = re.compile(
-    r'^\d+\s+[A-Z][A-Z()\-]*\/\d+\/\d{4}'
+    r'^\d+\.?\s+([A-Za-z][A-Za-z().\-\s]*?)(?:\/|\s+)(\d+)\/(\d{4})'
 )
 
 LINKED_CASE_PATTERN = re.compile(
-    r'(IA\(ST\)|IA|WP\(L\)|WP\(ST\)|WP|APEAL|IPA\(L\))\/\d+\/\d{4}'
+    r'\b([A-Za-z][A-Za-z().\-\s]*?)(?:\/|\s+)(\d+)\/(\d{4})\b'
 )
 
-# Footer: 
-PAGE_FOOTER_PATTERN = re.compile(r'^\d{2}/\d{2}/\d{4}\s+\d{2}:\d{2}:\d{2}')
-
-# Header:
-PAGE_HEADER_PATTERN = re.compile(r'^DAILY MAIN CAUSELIST COURT NO')
-
-IN_CASE_PATTERN = re.compile(r'^In\s+[A-Z][A-Z()\-]*\/\d+\/\d{4}')
+IN_CASE_PATTERN = re.compile(
+    r'^In\s+([A-Za-z][A-Za-z().\-\s]*?)(?:\/|\s+)(\d+)\/(\d{4})\b',
+    re.IGNORECASE
+)
 
 def is_case_start(text):
     return bool(CASE_PATTERN.match(text.strip()))
@@ -207,7 +226,8 @@ def parse_case(case_rows):
     "remarks_list": [],
     "state_case": False,
     "page_no": "",
-    "city": ""
+    "city": "",
+    "high_court": ""
 }
 
     petitioner_lines = []
@@ -224,13 +244,10 @@ def parse_case(case_rows):
     # CASE NUMBER
     # ----------------------------
 
-    m = re.search(
-        r'[A-Z][A-Z()\-]*\/\d+\/\d{4}',
-        first_row["left"]
-    )
+    m = LINKED_CASE_PATTERN.search(first_row["left"])
 
     if m:
-        case["case_no"] = m.group()
+        case["case_no"] = m.group().strip()
 
     # ----------------------------
     # PETITIONER
@@ -239,13 +256,12 @@ def parse_case(case_rows):
     left = first_row["left"]
 
     left = re.sub(
-        r'^\d+\s+',
+        r'^\d+\.?\s+',
         '',
         left
     )
 
-    left = re.sub(
-        r'[A-Z][A-Z()\-]*\/\d+\/\d{4}',
+    left = LINKED_CASE_PATTERN.sub(
         '',
         left
     )
@@ -295,7 +311,8 @@ def parse_case(case_rows):
             if IN_CASE_PATTERN.match(left):
                 continue
 
-            if "[Civil]" in left or "[Criminal]" in left or "[Original]" in left:
+            left_lower = left.lower()
+            if "[civil]" in left_lower or "[criminal]" in left_lower or "[original]" in left_lower:
                 continue
 
             if left == "VS":
@@ -324,15 +341,17 @@ def parse_case(case_rows):
         if LINKED_CASE_PATTERN.match(left) and mode == "respondent":
             continue
 
-        if "[Civil]" in left or "[Criminal]" in left or "[Original]" in left:
+        left_lower = left.lower()
+        if "[civil]" in left_lower or "[criminal]" in left_lower or "[original]" in left_lower:
 
             type_match = re.search(
-                r'\[(.*?)\]',
-                left
+                r'\[(Civil|Criminal|Original)\]',
+                left,
+                re.IGNORECASE
             )
 
             if type_match:
-                case["case_type"] = type_match.group(1)
+                case["case_type"] = type_match.group(1).title()
 
             # Sometimes VS is on same row
             if re.search(r'\bVS\b', left, re.IGNORECASE):
@@ -437,15 +456,14 @@ def parse_case(case_rows):
     )
 
     petitioner = re.sub(r'\s+', ' ', petitioner)
-    petitioner = re.sub(
-        r'(IA\(ST\)|IA|WP\(L\)|WP\(ST\)|WP|APEAL|IPA\(L\))\/\d+\/\d{4}',
+    petitioner = LINKED_CASE_PATTERN.sub(
         '',
         petitioner
     ).strip()
-    petitioner = re.sub(r'\[(Civil|Criminal|Original)\]', '', petitioner).strip()  # ← ADD
+    petitioner = re.sub(r'\[(Civil|Criminal|Original)\]', '', petitioner, flags=re.IGNORECASE).strip()  # ← ADD
 
     respondent = re.sub(r'\s+', ' ', respondent)
-    respondent = re.sub(r'\[(Civil|Criminal|Original)\]', '', respondent).strip()  # ← ADD
+    respondent = re.sub(r'\[(Civil|Criminal|Original)\]', '', respondent, flags=re.IGNORECASE).strip()  # ← ADD
 
     case["petitioner"] = petitioner.strip()
     case["respondent"] = respondent.strip()
@@ -493,21 +511,82 @@ def parse_case(case_rows):
 # PARSING FUNCTION FOR FASTAPI
 # ====================================================
     
+def stream_pdf_cases(pdf_path):
+    # First find total pages without keeping the file open
+    with pdfplumber.open(pdf_path) as pdf:
+        total_pages = len(pdf.pages)
+        
+    yield {"type": "metadata", "total_pages": total_pages}
+    
+    current_case_rows = []
+    
+    # Process in chunks of 50 pages to prevent memory leaks from pdfplumber caching
+    chunk_size = 50
+    for chunk_start in range(0, total_pages, chunk_size):
+        chunk_end = min(chunk_start + chunk_size, total_pages)
+        
+        with pdfplumber.open(pdf_path) as pdf:
+            for idx in range(chunk_start, chunk_end):
+                page = pdf.pages[idx]
+                page_no = idx + 1
+                
+                try:
+                    words = page.extract_words()
+                except Exception as e:
+                    # If page extraction fails, skip or log error
+                    yield {"type": "progress", "page": page_no, "total_pages": total_pages}
+                    continue
+                
+                rows = defaultdict(list)
+                for w in words:
+                    y = round(w["top"])
+                    rows[y].append(w)
+                    
+                for y in sorted(rows):
+                    left_words = []
+                    right_words = []
+                    for w in sorted(rows[y], key=lambda x: x["x0"]):
+                        if w["x0"] < COLUMN_SPLIT:
+                            left_words.append(w["text"])
+                        else:
+                            right_words.append(w["text"])
+                            
+                    left_text = " ".join(left_words).strip()
+                    right_text = " ".join(right_words).strip()
+                    
+                    if PAGE_FOOTER_PATTERN.match(left_text):
+                        continue
+                    if PAGE_HEADER_PATTERN.match(left_text):
+                        continue
+                        
+                    row_data = {
+                        "page": page_no,
+                        "left": left_text,
+                        "right": right_text
+                    }
+                    
+                    if is_case_start(left_text):
+                        if current_case_rows:
+                            case_data = parse_case(current_case_rows)
+                            yield {"type": "case", "case": case_data}
+                        current_case_rows = [row_data]
+                    else:
+                        if current_case_rows:
+                            current_case_rows.append(row_data)
+                            
+                yield {"type": "progress", "page": page_no, "total_pages": total_pages}
+                
+    if current_case_rows:
+        case_data = parse_case(current_case_rows)
+        yield {"type": "case", "case": case_data}
+
 def parse_pdf(pdf_path):
-
-    df = extract_rows(pdf_path)
-
-    case_blocks = split_cases(df)
-
-    parsed_cases = []
-
-    for block in case_blocks:
-
-        case = parse_case(block)
-
-        parsed_cases.append(case)
-
-    return parsed_cases
+    generator = stream_pdf_cases(pdf_path)
+    cases = []
+    for item in generator:
+        if item["type"] == "case":
+            cases.append(item["case"])
+    return cases
 
 
 
