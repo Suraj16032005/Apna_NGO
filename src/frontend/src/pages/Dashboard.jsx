@@ -1,5 +1,5 @@
-import React, { useState, useEffect } from "react";
-import API from "../services/api";
+import React, { useState, useEffect, useCallback } from "react";
+import API, { fetchCases, flushCases } from "../services/api";
 import UploadSection from "../components/UploadSection";
 import ProgressBar from "../components/ProgressBar";
 import StatsCards from "../components/StatsCards";
@@ -53,6 +53,46 @@ export default function Dashboard() {
     });
 
     const [visibleCount, setVisibleCount] = useState(50);
+    const [dbLoading, setDbLoading] = useState(true);
+    const [flushing, setFlushing] = useState(false);
+
+    const loadCasesFromDb = useCallback(async () => {
+        try {
+            const response = await fetchCases();
+            setCases(response.data.cases || []);
+        } catch (error) {
+            console.error("Failed to load cases from database:", error);
+        } finally {
+            setDbLoading(false);
+        }
+    }, []);
+
+    useEffect(() => {
+        loadCasesFromDb();
+    }, [loadCasesFromDb]);
+
+    const handleFlushData = async () => {
+        if (
+            !window.confirm(
+                "This will permanently delete all stored case data from the database. You will need to re-parse PDFs to restore it. Continue?"
+            )
+        ) {
+            return;
+        }
+
+        setFlushing(true);
+        try {
+            await flushCases();
+            setCases([]);
+            setCourtFiles({});
+            alert("All stored case data has been flushed.");
+        } catch (error) {
+            console.error("Failed to flush database:", error);
+            alert("Failed to flush data. Make sure MongoDB is running and the backend is connected.");
+        } finally {
+            setFlushing(false);
+        }
+    };
 
     // Reset visible count when filter changes to prevent performance lag
     useEffect(() => {
@@ -67,10 +107,10 @@ export default function Dashboard() {
         const total = activeCourts.length;
         setLoading(true);
         setProgress(0);
-        setCases([]); // Reset previous cases
         setVisibleCount(50);
 
-        const allCases = [];
+        const caseKey = (c) => `${c.high_court || ""}::${c.case_no || ""}`;
+        const caseMap = new Map(cases.map((c) => [caseKey(c), c]));
 
         for (let i = 0; i < total; i++) {
             const court = activeCourts[i];
@@ -117,10 +157,15 @@ export default function Dashboard() {
                         try {
                             const data = JSON.parse(dataStr);
                             if (data.type === "case") {
-                                allCases.push(data.case);
+                                caseMap.set(caseKey(data.case), data.case);
+                                setCases(Array.from(caseMap.values()));
+                            } else if (data.type === "cached") {
+                                setProgressStatus({
+                                    text: `Loaded cached data for ${court} (${data.case_count} cases) — skipping re-parse`,
+                                    completed: i,
+                                    total: total
+                                });
                             } else if (data.type === "progress") {
-                                // Batch state updates to cases on progress events to avoid lag
-                                setCases([...allCases]);
                                 const currentProgress = ((i + (data.page / data.total_pages)) / total) * 100;
                                 setProgress(Math.round(currentProgress));
                                 setProgressStatus({
@@ -137,8 +182,9 @@ export default function Dashboard() {
                     }
                 }
 
-                // Final commit of cases for this file
-                setCases([...allCases]);
+                // Sync from database for authoritative state after each court
+                await loadCasesFromDb();
+
                 setProgress(Math.round(((i + 1) / total) * 100));
 
             } catch (error) {
@@ -148,13 +194,14 @@ export default function Dashboard() {
             }
         }
 
+        await loadCasesFromDb();
+
         setProgress(100);
         setProgressStatus({
             text: "All courts parsed successfully!",
             completed: total,
             total: total
         });
-        setCases([...allCases]);
 
         setTimeout(() => {
             setLoading(false);
@@ -174,13 +221,10 @@ export default function Dashboard() {
     const filingTypes = [
         ...new Set(
             cases
-                .map((c) => {
-                    if (!c.case_no) return null;
-                    return c.case_no.split("/")[0];
-                })
+                .map((c) => c.case_type)
                 .filter(Boolean)
         ),
-    ];
+    ].sort();
 
     const filteredCases = cases.filter((c) => {
         const matchesSearch =
@@ -193,11 +237,10 @@ export default function Dashboard() {
         if (legalCategory === "State") {
             matchesLegalCategory = c.state_case === true;
         } else if (legalCategory) {
-            matchesLegalCategory = c.case_type === legalCategory;
+            matchesLegalCategory = c.legal_category === legalCategory;
         }
 
-        const casePrefix = c.case_no?.split("/")[0];
-        const matchesFilingType = !filingType || casePrefix === filingType;
+        const matchesFilingType = !filingType || c.case_type === filingType;
         const matchesCity = !cityFilter || c.city === cityFilter;
         const matchesHighCourt = !highCourtFilter || c.high_court === highCourtFilter;
 
@@ -214,9 +257,9 @@ export default function Dashboard() {
     // KPIs
     // ----------------------------
     const totalCases = filteredCases.length;
-    const criminalCases = filteredCases.filter((c) => c.case_type === "Criminal").length;
-    const originalCases = filteredCases.filter((c) => c.case_type === "Original").length;
-    const civilCases = filteredCases.filter((c) => c.case_type === "Civil").length;
+    const criminalCases = filteredCases.filter((c) => c.legal_category === "Criminal").length;
+    const originalCases = filteredCases.filter((c) => c.legal_category === "Original").length;
+    const civilCases = filteredCases.filter((c) => c.legal_category === "Civil").length;
     const stateCases = filteredCases.filter((c) => c.state_case === true).length;
 
     return (
@@ -224,13 +267,30 @@ export default function Dashboard() {
             <div className="max-w-7xl mx-auto p-6">
                 
                 {/* HEADER */}
-                <div className="mb-8">
-                    <h1 className="text-4xl font-bold">
-                        Sanjivani Legal Intelligence
-                    </h1>
-                    <p className="text-gray-500 mt-2">
-                        Upload Cause List PDFs and analyze cases instantly
-                    </p>
+                <div className="mb-8 flex flex-col sm:flex-row sm:items-start sm:justify-between gap-4">
+                    <div>
+                        <h1 className="text-4xl font-bold">
+                            Sanjivani Legal Intelligence
+                        </h1>
+                        <p className="text-gray-500 mt-2">
+                            Upload Cause List PDFs and analyze cases instantly
+                        </p>
+                        {dbLoading && (
+                            <p className="text-sm text-blue-600 mt-1">Loading stored cases...</p>
+                        )}
+                        {!dbLoading && cases.length > 0 && (
+                            <p className="text-sm text-emerald-600 mt-1">
+                                {cases.length} case{cases.length !== 1 ? "s" : ""} loaded from database
+                            </p>
+                        )}
+                    </div>
+                    <button
+                        onClick={handleFlushData}
+                        disabled={loading || flushing || cases.length === 0}
+                        className="self-start px-4 py-2 text-sm font-semibold text-red-600 bg-white border border-red-200 rounded-lg hover:bg-red-50 hover:border-red-300 transition-colors disabled:opacity-50 disabled:cursor-not-allowed shadow-sm"
+                    >
+                        {flushing ? "Flushing..." : "Flush All Data"}
+                    </button>
                 </div>
 
                 {/* UPLOAD SECTION */}
@@ -296,8 +356,10 @@ export default function Dashboard() {
                     )}
                     {filteredCases.length === 0 && (
                         <div className="bg-white rounded-xl shadow p-8 text-center text-gray-500">
-                            {cases.length === 0 
+                            {cases.length === 0 && !dbLoading
                                 ? "No cause lists parsed yet. Please upload cause list PDFs next to the respective High Courts and parse them." 
+                                : cases.length === 0 && dbLoading
+                                ? "Loading stored cases..."
                                 : "No cases found matching the selected filters."
                             }
                         </div>
