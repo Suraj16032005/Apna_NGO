@@ -3,5 +3,5 @@ uvicorn
 python-multipart
 pandas
 pdfplumber
-pymongo
+mysql-connector-python
 python-dotenv

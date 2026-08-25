@@ -88,7 +88,7 @@ export default function Dashboard() {
             alert("All stored case data has been flushed.");
         } catch (error) {
             console.error("Failed to flush database:", error);
-            alert("Failed to flush data. Make sure MongoDB is running and the backend is connected.");
+            alert("Failed to flush data. Make sure MySQL is running and the backend is connected.");
         } finally {
             setFlushing(false);
         }

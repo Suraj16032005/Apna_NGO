@@ -5,7 +5,6 @@ const API = axios.create({
 });
 
 export const fetchCases = () => API.get("/cases");
-
 export const flushCases = () => API.delete("/cases");
 
 export default API;

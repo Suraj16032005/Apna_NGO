@@ -15,7 +15,7 @@ CASE_NO_SPLIT_PATTERN = re.compile(
 
 VS_PATTERN = re.compile(r'\s+(?:V[sS]\.?|V/[sS]|versus)\s+', re.IGNORECASE)
 
-def is_case_start_line(item_text, case_text):
+def is_case_start_line(item_text, case_text, next_case_text=None):
     if not item_text:
         return False
     item_clean = item_text.strip().replace(".", "")
@@ -23,9 +23,14 @@ def is_case_start_line(item_text, case_text):
     if not re.match(r'^\d{1,3}[A-Z]?$', item_clean):
         return False
     # And case_text must contain a year slash (e.g. /2025)
-    if not re.search(r'/\d{4}', case_text):
-        return False
-    return True
+    if re.search(r'/\d{4}', case_text):
+        return True
+    # If case_text doesn't have the year slash, but ends with a hyphen or contains common case indicators,
+    # and the year slash is in the next line of case text
+    if next_case_text and re.search(r'/\d{4}', next_case_text):
+        if re.search(r'[A-Za-z]', case_text):
+            return True
+    return False
 
 def split_parties(party_lines):
     full_text = " ".join(party_lines).strip()
@@ -104,7 +109,25 @@ def parse_case_block(rows, current_side_mode):
     adv_lines = [r["adv"].strip() for r in rows if r["adv"].strip()]
     other_lines = [r["other"].strip() for r in rows if r["other"].strip()]
     
-    main_case_no = case_lines[0] if case_lines else ""
+    main_case_no = ""
+    consumed_count = 0
+    if case_lines:
+        main_case_no = case_lines[0]
+        consumed_count = 1
+        if not re.search(r'/\d{4}', main_case_no) and len(case_lines) > 1:
+            combined_case_no = main_case_no
+            for i in range(1, len(case_lines)):
+                if not re.search(r'/\d{4}', combined_case_no):
+                    next_line = case_lines[i]
+                    if combined_case_no.endswith("-"):
+                        combined_case_no += next_line
+                    else:
+                        combined_case_no += " " + next_line
+                    consumed_count += 1
+                else:
+                    break
+            if re.search(r'/\d{4}', combined_case_no):
+                main_case_no = combined_case_no
     
     case_type = ""
     year = ""
@@ -119,7 +142,7 @@ def parse_case_block(rows, current_side_mode):
     linked_cases = []
     remarks_list = []
     
-    for line in case_lines[1:]:
+    for line in case_lines[consumed_count:]:
         match = DELHI_CASE_PATTERN.search(line)
         if match:
             linked_cases.append({
@@ -255,7 +278,8 @@ def stream_pdf_cases(pdf_path):
                     if not found:
                         rows[w["top"]] = [w]
                         
-                for y in sorted(rows):
+                sorted_ys = sorted(rows)
+                for idx_y, y in enumerate(sorted_ys):
                     line_words = sorted(rows[y], key=lambda x: x["x0"])
                     line_text = " ".join(w["text"] for w in line_words)
                     
@@ -275,22 +299,20 @@ def stream_pdf_cases(pdf_path):
                     col4 = []
                     col5 = []
                     for w in line_words:
-                        if w["x0"] < 75:
+                        if w["x0"] < 90:
                             col1.append(w["text"])
-                        elif w["x0"] < 265:
+                        elif w["x0"] < 170:
                             col2.append(w["text"])
                         elif w["x0"] < 440:
                             col3.append(w["text"])
-                        elif w["x0"] < 580:
-                            col4.append(w["text"])
                         else:
-                            col5.append(w["text"])
+                            col4.append(w["text"])
                             
                     item_text = " ".join(col1).strip()
                     case_text = " ".join(col2).strip()
                     party_text = " ".join(col3).strip()
                     adv_text = " ".join(col4).strip()
-                    other_text = " ".join(col5).strip()
+                    other_text = ""
                     
                     if y < 70 or y > 800:
                         continue
@@ -304,7 +326,21 @@ def stream_pdf_cases(pdf_path):
                         "other": other_text
                     }
                     
-                    if is_case_start_line(item_text, case_text):
+                    next_case_text = ""
+                    for j in range(idx_y + 1, len(sorted_ys)):
+                        ny = sorted_ys[j]
+                        n_words = sorted(rows[ny], key=lambda x: x["x0"])
+                        n_text = " ".join(w["text"] for w in n_words)
+                        if is_header_or_info_line(n_text):
+                            continue
+                        ncol2 = []
+                        for nw in n_words:
+                            if 75 <= nw["x0"] < 265:
+                                ncol2.append(nw["text"])
+                        next_case_text = " ".join(ncol2).strip()
+                        break
+                    
+                    if is_case_start_line(item_text, case_text, next_case_text):
                         if current_case_rows:
                             case_data = parse_case_block(current_case_rows, current_side_mode)
                             yield {"type": "case", "case": case_data}

@@ -1,5 +1,4 @@
 from dotenv import load_dotenv
-
 load_dotenv()
 
 from fastapi import FastAPI, UploadFile, File, Form, HTTPException
@@ -12,12 +11,13 @@ from typing import List
 
 from court_parser import get_stream_parser
 from database import (
-    flush_all_data,
+    init_db,
     get_all_cases,
+    is_document_parsed,
     get_cases_for_document,
     insert_case,
-    is_document_parsed,
     mark_document_parsed,
+    flush_all_data,
 )
 
 def sse(payload):
@@ -43,6 +43,14 @@ app = FastAPI(
     title="Sanjivani Legal Intelligence Parser API"
 )
 
+@app.on_event("startup")
+def on_startup():
+    try:
+        init_db()
+        print("Database initialized successfully.")
+    except Exception as e:
+        print(f"Failed to initialize database: {e}")
+
 # CORS for Frontend
 
 app.add_middleware(
@@ -60,14 +68,12 @@ os.makedirs(
     exist_ok=True
 )
 
-
 @app.get("/")
 def home():
     return {
         "status": "running",
         "message": "Sanjivani Legal Intelligence Parser API"
     }
-
 
 @app.get("/cases")
 def list_cases():
@@ -79,7 +85,6 @@ def list_cases():
             status_code=500,
             detail=f"Failed to fetch cases from database: {str(e)}"
         )
-
 
 @app.delete("/cases")
 def clear_cases():
