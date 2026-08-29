@@ -8,5 +8,8 @@ def get_stream_parser(court: str):
     elif "delhi" in court_norm:
         from parsers.delhi_parser import stream_pdf_cases
         return stream_pdf_cases
+    elif "allahabad" in court_norm:
+        from parsers.allahabad_parser import stream_pdf_cases
+        return stream_pdf_cases
     else:
         raise ValueError(f"Unsupported High Court: {court}")
