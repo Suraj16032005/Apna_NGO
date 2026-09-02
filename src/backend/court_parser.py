@@ -14,5 +14,8 @@ def get_stream_parser(court: str):
     elif "gujarat" in court_norm:
         from parsers.gujarat_parser import stream_pdf_cases
         return stream_pdf_cases
+    elif "kerala" in court_norm:
+        from parsers.kerala_parser import stream_pdf_cases
+        return stream_pdf_cases
     else:
         raise ValueError(f"Unsupported High Court: {court}")
